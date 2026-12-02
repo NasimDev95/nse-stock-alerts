@@ -1,0 +1,33 @@
+name: NSE Stock Alert Bot
+
+on:
+  schedule:
+    # Har 15 minute me Mon-Fri, 9:15 AM - 3:30 PM IST (3:45 AM - 10:00 AM UTC)
+    - cron: "*/15 3-10 * * 1-5"
+  workflow_dispatch: # Manual run button ke liye
+
+jobs:
+  run-stock-alerts:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install yfinance pandas requests pytz
+
+      - name: Run Stock Alert Bot
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PORTFOLIO_STOCKS: ${{ secrets.PORTFOLIO_STOCKS }}
+        run: |
+          python stock_alert_bot.py
