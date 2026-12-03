@@ -1,9 +1,11 @@
+```python
 import os
 import sys
 import json
 import time
 import argparse
 from datetime import datetime
+from io import StringIO
 import pytz
 import requests
 import pandas as pd
@@ -16,19 +18,19 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
 # Apne existing shares yahan add karein (NSE symbols ke aage '.NS' lagayein)
-# Ya environment variable PORTFOLIO_STOCKS="RELIANCE.NS,TCS.NS" set karein
-DEFAULT_HOLDINGS = [
-    # "RELIANCE.NS",
-    # "TCS.NS",
-    # "INFY.NS",
-    # "HDFCBANK.NS",
-]
+# Ya GitHub Secret / env var PORTFOLIO_STOCKS="DHAMPURSUG.NS,JPL.NS,PCJEWELLER.NS" set karein
+DEFAULT_HOLDINGS = []
 
-MAX_PRICE_LIMIT = 500.0          # Share price ₹500 se kam hona chahiye
-MIN_GAIN_PCT = 3.0               # Kam se kam +3% up hona chahiye
-HOLDING_DROP_PCT = -2.0          # Existing share -2% ya usse zyada down ho
-BATCH_SIZE = 150                 # Ek baar me kitne stocks fetch karne hain
+MAX_PRICE_LIMIT = 500.0            # Share price ₹500 se kam hona chahiye
+MIN_GAIN_PCT = 3.0                 # Kam se kam +3% up hona chahiye
+HOLDING_DROP_PCT = -2.0            # Existing share -2% ya usse zyada down ho
 
+# Established & Trusty Stock Filters
+MIN_MARKET_CAP_INR = 1_000 * 1e7   # Minimum ₹1,000 Crore Market Cap
+MIN_AVG_VOLUME = 50_000            # Minimum 50,000 daily volume (achhi liquidity ke liye)
+MAX_PE_RATIO = 80.0                # Overvalued/bubble stocks avoid karne ke liye
+
+BATCH_SIZE = 150
 IST = pytz.timezone("Asia/Kolkata")
 NSE_EQUITY_CSV = "https://archives.nseindia.com/content/equities/EQUITY_L.csv"
 
@@ -54,7 +56,7 @@ def get_holdings() -> list[str]:
 def is_market_open() -> bool:
     """Check if current IST time is within Indian stock market hours (Mon-Fri, 9:15 - 15:35)."""
     now = datetime.now(IST)
-    if now.weekday() >= 5:  # Saturday = 5, Sunday = 6
+    if now.weekday() >= 5:
         return False
     market_start = now.replace(hour=9, minute=15, second=0, microsecond=0)
     market_end = now.replace(hour=15, minute=35, second=0, microsecond=0)
@@ -62,7 +64,7 @@ def is_market_open() -> bool:
 
 
 def send_telegram_message(message: str) -> bool:
-    """Send a formatted message to Telegram."""
+    """Send a formatted HTML message to Telegram."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         print("[WARN] TELEGRAM_BOT_TOKEN ya TELEGRAM_CHAT_ID set nahi hai. Console output:")
         print(message)
@@ -119,11 +121,8 @@ def fetch_nse_symbols() -> list[str]:
     try:
         resp = requests.get(NSE_EQUITY_CSV, headers=headers, timeout=20)
         resp.raise_for_status()
-        from io import StringIO
         df = pd.read_csv(StringIO(resp.text))
-        # Filter only EQ series (regular equities)
-        if " SERIES" in df.columns:
-            df.columns = [c.strip() for c in df.columns]
+        df.columns = [c.strip() for c in df.columns]
         if "SERIES" in df.columns:
             df = df[df["SERIES"].astype(str).str.strip() == "EQ"]
         symbols = [f"{str(sym).strip()}.NS" for sym in df["SYMBOL"].dropna().unique()]
@@ -134,53 +133,105 @@ def fetch_nse_symbols() -> list[str]:
         return []
 
 
-def is_profitable_last_1y(symbol: str) -> tuple[bool, str]:
+def extract_price_volume_change(df_ticker: pd.DataFrame) -> tuple[float | None, float | None, float]:
+    """Extract latest price, daily % change, and latest volume from a 5d yfinance DataFrame."""
+    if df_ticker is None or df_ticker.empty or "Close" not in df_ticker.columns:
+        return None, None, 0.0
+    closes = df_ticker["Close"].dropna()
+    if len(closes) < 2:
+        return None, None, 0.0
+    prev_close = float(closes.iloc[-2])
+    curr_price = float(closes.iloc[-1])
+    if prev_close <= 0:
+        return None, None, 0.0
+    pct_change = ((curr_price - prev_close) / prev_close) * 100.0
+    vol = 0.0
+    if "Volume" in df_ticker.columns:
+        vols = df_ticker["Volume"].dropna()
+        if len(vols) >= 1:
+            vol = float(vols.iloc[-1])
+    return curr_price, pct_change, vol
+
+
+def evaluate_trusty_stock(symbol: str) -> tuple[bool, dict]:
     """
-    Check if the company was profitable in the last 1 year.
-    Priority 1: Sum of last 4 quarters Net Income (TTM).
-    Priority 2: Latest Annual Net Income.
+    Check 1-year profitability + established/trusty quality filters:
+      1. Market Cap >= ₹1,000 Cr
+      2. Average Volume >= 50,000
+      3. Last 1 Year Profitable (TTM or Annual Net Income > 0)
+      4. Reasonable P/E (0 < P/E <= 80, if available)
+    Returns (is_qualified, details_dict).
     """
     try:
         ticker = yf.Ticker(symbol)
+        info = ticker.info or {}
 
-        # 1. Try Quarterly Income Statement (TTM = last 4 quarters)
+        # 1. Market Cap filter
+        mcap = info.get("marketCap") or 0
+        if mcap < MIN_MARKET_CAP_INR:
+            return False, {"reason": f"Low Market Cap (₹{mcap / 1e7:.0f} Cr)"}
+
+        # 2. Liquidity / Volume filter
+        avg_vol = info.get("averageVolume") or info.get("volume") or 0
+        if avg_vol < MIN_AVG_VOLUME:
+            return False, {"reason": f"Low Volume ({avg_vol})"}
+
+        # 3. 1-Year Profitability check (TTM preferred, fallback to Annual)
+        net_profit_cr = None
+        profit_label = "1Y Profit"
         q_stmt = ticker.quarterly_income_stmt
         if q_stmt is not None and not q_stmt.empty:
             for row_name in ["Net Income", "Net Income Common Stockholders", "Net Income Continuous Operations"]:
                 if row_name in q_stmt.index:
                     vals = q_stmt.loc[row_name].dropna().iloc[:4]
                     if len(vals) >= 2:
-                        ttm_profit = float(vals.sum())
-                        return ttm_profit > 0, f"TTM Net Profit: ₹{ttm_profit / 1e7:.2f} Cr"
+                        net_profit_cr = float(vals.sum()) / 1e7
+                        profit_label = "TTM Profit"
+                        break
 
-        # 2. Fallback to Annual Income Statement
-        a_stmt = ticker.income_stmt
-        if a_stmt is not None and not a_stmt.empty:
-            for row_name in ["Net Income", "Net Income Common Stockholders", "Net Income Continuous Operations"]:
-                if row_name in a_stmt.index:
-                    vals = a_stmt.loc[row_name].dropna()
-                    if len(vals) >= 1:
-                        annual_profit = float(vals.iloc[0])
-                        return annual_profit > 0, f"Annual Net Profit: ₹{annual_profit / 1e7:.2f} Cr"
+        if net_profit_cr is None:
+            a_stmt = ticker.income_stmt
+            if a_stmt is not None and not a_stmt.empty:
+                for row_name in ["Net Income", "Net Income Common Stockholders", "Net Income Continuous Operations"]:
+                    if row_name in a_stmt.index:
+                        vals = a_stmt.loc[row_name].dropna()
+                        if len(vals) >= 1:
+                            net_profit_cr = float(vals.iloc[0]) / 1e7
+                            profit_label = "Annual Profit"
+                            break
 
-        return False, "Financials unavailable"
+        if net_profit_cr is None or net_profit_cr <= 0:
+            return False, {"reason": "Not profitable in last 1Y"}
+
+        # 4. Valuation sanity check (avoid extreme loss/bubble P/E)
+        pe = info.get("trailingPE")
+        if pe is not None and (pe <= 0 or pe > MAX_PE_RATIO):
+            return False, {"reason": f"High/Invalid P/E ({pe:.1f})"}
+
+        roe = info.get("returnOnEquity")
+        roe_str = f"{roe * 100:.1f}%" if isinstance(roe, (int, float)) else "N/A"
+        pe_str = f"{pe:.1f}" if isinstance(pe, (int, float)) else "N/A"
+        high_52 = info.get("fiftyTwoWeekHigh")
+        low_52 = info.get("fiftyTwoWeekLow")
+        range_52 = (
+            f"₹{low_52:.1f} - ₹{high_52:.1f}"
+            if isinstance(low_52, (int, float)) and isinstance(high_52, (int, float))
+            else "N/A"
+        )
+
+        details = {
+            "name": info.get("shortName") or symbol.replace(".NS", ""),
+            "sector": info.get("sector") or "N/A",
+            "mcap_cr": mcap / 1e7,
+            "profit_label": profit_label,
+            "profit_cr": net_profit_cr,
+            "pe": pe_str,
+            "roe": roe_str,
+            "range_52": range_52,
+        }
+        return True, details
     except Exception as e:
-        return False, f"Error checking profit: {e}"
-
-
-def extract_price_and_change(df_ticker: pd.DataFrame) -> tuple[float | None, float | None]:
-    """Extract latest price and daily % change from a 5d yfinance DataFrame."""
-    if df_ticker is None or df_ticker.empty or "Close" not in df_ticker.columns:
-        return None, None
-    closes = df_ticker["Close"].dropna()
-    if len(closes) < 2:
-        return None, None
-    prev_close = float(closes.iloc[-2])
-    curr_price = float(closes.iloc[-1])
-    if prev_close <= 0:
-        return None, None
-    pct_change = ((curr_price - prev_close) / prev_close) * 100.0
-    return curr_price, pct_change
+        return False, {"reason": f"Error: {e}"}
 
 
 def check_holdings(holdings: list[str], history: dict) -> None:
@@ -209,14 +260,15 @@ def check_holdings(holdings: list[str], history: dict) -> None:
             continue
 
         df_sym = data if len(holdings) == 1 else data.get(sym)
-        curr_price, pct_change = extract_price_and_change(df_sym)
+        curr_price, pct_change, _ = extract_price_volume_change(df_sym)
         if curr_price is None:
             continue
 
         if pct_change <= HOLDING_DROP_PCT:
-            clean_name = sym.replace(".NS", "")
+            clean_name = sym.replace(".NS", "").replace(".BO", "")
             alerts.append(
-                f"• <b>{clean_name}</b>: ₹{curr_price:.2f} (<b>{pct_change:.2f}%</b>)"
+                f"• <b>{clean_name}</b>: ₹{curr_price:.2f} (<b>{pct_change:.2f}%</b>) | "
+                f"<a href=\"https://www.screener.in/company/{clean_name}/\">Details</a>"
             )
             history["holdings_down"].append(sym)
 
@@ -231,7 +283,7 @@ def check_holdings(holdings: list[str], history: dict) -> None:
 
 
 def scan_market_gainers(symbols: list[str], history: dict) -> None:
-    """Rule 1: Find NSE stocks < ₹500, >= +3% up, and profitable in last 1 year."""
+    """Rule 1: Find trusty NSE stocks < ₹500, >= +3% up, and profitable in last 1 year."""
     if not symbols:
         return
 
@@ -254,40 +306,43 @@ def scan_market_gainers(symbols: list[str], history: dict) -> None:
                 if sym in history["gainers"]:
                     continue
                 df_sym = data if len(batch) == 1 else data.get(sym)
-                curr_price, pct_change = extract_price_and_change(df_sym)
+                curr_price, pct_change, vol = extract_price_volume_change(df_sym)
                 if curr_price is None:
                     continue
-                if curr_price < MAX_PRICE_LIMIT and pct_change >= MIN_GAIN_PCT:
+                if curr_price < MAX_PRICE_LIMIT and pct_change >= MIN_GAIN_PCT and vol >= MIN_AVG_VOLUME:
                     candidates.append((sym, curr_price, pct_change))
         except Exception as e:
             print(f"[WARN] Batch {i}-{i+BATCH_SIZE} error: {e}")
-        time.sleep(0.5)
+        time.sleep(0.3)
 
-    print(f"[INFO] Found {len(candidates)} price/gain candidates. Checking 1-year profitability...")
+    print(f"[INFO] Found {len(candidates)} price/gain/volume candidates. Checking fundamentals...")
 
-    profitable_alerts = []
+    qualified_alerts = []
     for sym, curr_price, pct_change in candidates:
-        profitable, profit_note = is_profitable_last_1y(sym)
-        if profitable:
+        ok, info = evaluate_trusty_stock(sym)
+        if ok:
             clean_name = sym.replace(".NS", "")
-            profitable_alerts.append(
-                f"• <b>{clean_name}</b>: ₹{curr_price:.2f} (<b>+{pct_change:.2f}%</b>)\n"
-                f"  └ <i>{profit_note}</i>"
+            qualified_alerts.append(
+                f"📌 <b>{clean_name}</b> ({info['name']})\n"
+                f"   • Price: <b>₹{curr_price:.2f}</b> (<b>+{pct_change:.2f}%</b>)\n"
+                f"   • Sector: {info['sector']} | MCap: ₹{info['mcap_cr']:,.0f} Cr\n"
+                f"   • {info['profit_label']}: ₹{info['profit_cr']:,.1f} Cr | P/E: {info['pe']} | ROE: {info['roe']}\n"
+                f"   • 52W Range: {info['range_52']}\n"
+                f"   • <a href=\"https://www.screener.in/company/{clean_name}/\">View Fundamentals on Screener</a>"
             )
             history["gainers"].append(sym)
         else:
-            print(f"[SKIP] {sym} (+{pct_change:.2f}%, ₹{curr_price:.2f}) -> Not profitable ({profit_note})")
+            print(f"[SKIP] {sym} (+{pct_change:.2f}%, ₹{curr_price:.2f}) -> {info.get('reason')}")
 
-    if profitable_alerts:
-        # Telegram message length limit ~4096 chars; split if needed
+    if qualified_alerts:
         now_str = datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST")
-        chunk_size = 15
-        for idx in range(0, len(profitable_alerts), chunk_size):
-            chunk = profitable_alerts[idx : idx + chunk_size]
+        chunk_size = 8
+        for idx in range(0, len(qualified_alerts), chunk_size):
+            chunk = qualified_alerts[idx : idx + chunk_size]
             msg = (
-                f"📈 <b>STOCK GAINER ALERT (&lt; ₹{int(MAX_PRICE_LIMIT)}, +{int(MIN_GAIN_PCT)}%+, 1Y Profitable)</b>\n"
+                f"📈 <b>TRUSTY STOCK GAINER ALERT (&lt; ₹{int(MAX_PRICE_LIMIT)}, +{int(MIN_GAIN_PCT)}%+, 1Y Profitable)</b>\n"
                 f"🕒 {now_str}\n\n"
-                + "\n".join(chunk)
+                + "\n\n".join(chunk)
             )
             send_telegram_message(msg)
 
@@ -299,21 +354,17 @@ def main():
     args = parser.parse_args()
 
     if args.test_telegram:
-        ok = send_telegram_message("✅ <b>Test Successful!</b> Aapka Stock Alert Bot Telegram se connect ho gaya hai.")
+        ok = send_telegram_message("✅ <b>Test Successful!</b> Aapka Updated Stock Alert Bot Telegram se connect ho gaya hai.")
         sys.exit(0 if ok else 1)
 
     if not args.force and not is_market_open():
         print("[INFO] Abhi Indian stock market band hai (9:15 AM - 3:35 PM IST, Mon-Fri). Exiting.")
-        print("       Testing ke liye '--force' flag use karein.")
         return
 
     history = load_alert_history()
     holdings = get_holdings()
 
-    # 1. Existing shares (-2% down) check
     check_holdings(holdings, history)
-
-    # 2. All NSE stocks (< ₹500, +3% up, 1Y profitable) check
     symbols = fetch_nse_symbols()
     scan_market_gainers(symbols, history)
 
@@ -323,3 +374,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+```
