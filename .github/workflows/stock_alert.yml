@@ -2,8 +2,8 @@ name: NSE Stock Alert Bot
 
 on:
   schedule:
-    # Har 15 minute me Mon-Fri, 9:15 AM - 3:30 PM IST (3:45 AM - 10:00 AM UTC)
-    - cron: "*/15 3-10 * * 1-5"
+    # Har 5 minute me Mon-Fri, 9:15 AM - 3:30 PM IST (3:45 AM - 10:00 AM UTC)
+    - cron: "*/5 3-10 * * 1-5"
   workflow_dispatch: # Manual run button ke liye
 
 jobs:
@@ -31,3 +31,4 @@ jobs:
           PORTFOLIO_STOCKS: ${{ secrets.PORTFOLIO_STOCKS }}
         run: |
           python stock_alert_bot.py
+          
