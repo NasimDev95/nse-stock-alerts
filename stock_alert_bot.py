@@ -24,10 +24,13 @@ MAX_PRICE_LIMIT = 500.0            # Share price ₹500 se kam hona chahiye
 MIN_GAIN_PCT = 3.0                 # Kam se kam +3% up hona chahiye
 HOLDING_DROP_PCT = -2.0            # Existing share -2% ya usse zyada down ho
 
-# Established & Trusty Stock Filters
+# Established & High-Growth Quality Filters
 MIN_MARKET_CAP_INR = 1_000 * 1e7   # Minimum ₹1,000 Crore Market Cap
-MIN_AVG_VOLUME = 50_000            # Minimum 50,000 daily volume (achhi liquidity ke liye)
-MAX_PE_RATIO = 80.0                # Overvalued/bubble stocks avoid karne ke liye
+MIN_AVG_VOLUME = 50_000            # Minimum 50,000 daily volume
+MAX_PE_RATIO = 30.0                # PE Ratio < 30
+MIN_ROE = 0.25                     # ROE > 25% (0.25)
+MIN_PROFIT_GROWTH = 0.50           # Profit Growth > 50% (0.50)
+MIN_SALES_GROWTH = 0.50            # Sales Growth > 50% (0.50)
 
 BATCH_SIZE = 150
 IST = pytz.timezone("Asia/Kolkata")
@@ -152,14 +155,32 @@ def extract_price_volume_change(df_ticker: pd.DataFrame) -> tuple[float | None, 
     return curr_price, pct_change, vol
 
 
+def compute_yoy_growth(stmt: pd.DataFrame | None, row_names: list[str]) -> float | None:
+    """Compute YoY growth ratio (e.g. 0.55 for +55%) from annual income statement."""
+    if stmt is None or stmt.empty:
+        return None
+    for row_name in row_names:
+        if row_name in stmt.index:
+            vals = stmt.loc[row_name].dropna()
+            if len(vals) >= 2:
+                curr_val = float(vals.iloc[0])
+                prev_val = float(vals.iloc[1])
+                if prev_val > 0:
+                    return (curr_val - prev_val) / prev_val
+    return None
+
+
 def evaluate_trusty_stock(symbol: str) -> tuple[bool, dict]:
     """
-    Check 1-year profitability + established/trusty quality filters:
+    Check all established + high-growth quality filters:
       1. Market Cap >= ₹1,000 Cr
       2. Average Volume >= 50,000
       3. Last 1 Year Profitable (TTM or Annual Net Income > 0)
-      4. Reasonable P/E (0 < P/E <= 80, if available)
-    Returns (is_qualified, details_dict).
+      4. PE Ratio < 30 (0 < PE < 30)
+      5. ROE > 25%
+      6. EPS > 0 (Positive)
+      7. Profit Growth > 50%
+      8. Sales Growth > 50%
     """
     try:
         ticker = yf.Ticker(symbol)
@@ -175,12 +196,31 @@ def evaluate_trusty_stock(symbol: str) -> tuple[bool, dict]:
         if avg_vol < MIN_AVG_VOLUME:
             return False, {"reason": f"Low Volume ({avg_vol})"}
 
-        # 3. 1-Year Profitability check (TTM preferred, fallback to Annual)
+        # 3. PE Ratio < 30
+        pe = info.get("trailingPE")
+        if not isinstance(pe, (int, float)) or pe <= 0 or pe >= MAX_PE_RATIO:
+            return False, {"reason": f"PE Ratio ({pe}) not in (0, {MAX_PE_RATIO})"}
+
+        # 4. ROE > 25%
+        roe = info.get("returnOnEquity")
+        if not isinstance(roe, (int, float)) or roe <= MIN_ROE:
+            roe_disp = f"{roe * 100:.1f}%" if isinstance(roe, (int, float)) else "N/A"
+            return False, {"reason": f"ROE ({roe_disp}) <= 25%"}
+
+        # 5. EPS > 0 (Positive)
+        eps = info.get("trailingEps")
+        if not isinstance(eps, (int, float)) or eps <= 0:
+            return False, {"reason": f"EPS ({eps}) not positive"}
+
+        # 6. 1-Year Profitability check (TTM preferred, fallback to Annual)
         net_profit_cr = None
         profit_label = "1Y Profit"
         q_stmt = ticker.quarterly_income_stmt
+        a_stmt = ticker.income_stmt
+
+        profit_rows = ["Net Income", "Net Income Common Stockholders", "Net Income Continuous Operations"]
         if q_stmt is not None and not q_stmt.empty:
-            for row_name in ["Net Income", "Net Income Common Stockholders", "Net Income Continuous Operations"]:
+            for row_name in profit_rows:
                 if row_name in q_stmt.index:
                     vals = q_stmt.loc[row_name].dropna().iloc[:4]
                     if len(vals) >= 2:
@@ -188,28 +228,38 @@ def evaluate_trusty_stock(symbol: str) -> tuple[bool, dict]:
                         profit_label = "TTM Profit"
                         break
 
-        if net_profit_cr is None:
-            a_stmt = ticker.income_stmt
-            if a_stmt is not None and not a_stmt.empty:
-                for row_name in ["Net Income", "Net Income Common Stockholders", "Net Income Continuous Operations"]:
-                    if row_name in a_stmt.index:
-                        vals = a_stmt.loc[row_name].dropna()
-                        if len(vals) >= 1:
-                            net_profit_cr = float(vals.iloc[0]) / 1e7
-                            profit_label = "Annual Profit"
-                            break
+        if net_profit_cr is None and a_stmt is not None and not a_stmt.empty:
+            for row_name in profit_rows:
+                if row_name in a_stmt.index:
+                    vals = a_stmt.loc[row_name].dropna()
+                    if len(vals) >= 1:
+                        net_profit_cr = float(vals.iloc[0]) / 1e7
+                        profit_label = "Annual Profit"
+                        break
 
         if net_profit_cr is None or net_profit_cr <= 0:
             return False, {"reason": "Not profitable in last 1Y"}
 
-        # 4. Valuation sanity check (avoid extreme loss/bubble P/E)
-        pe = info.get("trailingPE")
-        if pe is not None and (pe <= 0 or pe > MAX_PE_RATIO):
-            return False, {"reason": f"High/Invalid P/E ({pe:.1f})"}
+        # 7. Profit Growth > 50%
+        profit_growth = info.get("earningsGrowth")
+        if not isinstance(profit_growth, (int, float)):
+            profit_growth = info.get("earningsQuarterlyGrowth")
+        if not isinstance(profit_growth, (int, float)):
+            profit_growth = compute_yoy_growth(a_stmt, profit_rows)
 
-        roe = info.get("returnOnEquity")
-        roe_str = f"{roe * 100:.1f}%" if isinstance(roe, (int, float)) else "N/A"
-        pe_str = f"{pe:.1f}" if isinstance(pe, (int, float)) else "N/A"
+        if not isinstance(profit_growth, (int, float)) or profit_growth <= MIN_PROFIT_GROWTH:
+            pg_disp = f"{profit_growth * 100:.1f}%" if isinstance(profit_growth, (int, float)) else "N/A"
+            return False, {"reason": f"Profit Growth ({pg_disp}) <= 50%"}
+
+        # 8. Sales Growth > 50%
+        sales_growth = info.get("revenueGrowth")
+        if not isinstance(sales_growth, (int, float)):
+            sales_growth = compute_yoy_growth(a_stmt, ["Total Revenue", "Operating Revenue", "Revenue"])
+
+        if not isinstance(sales_growth, (int, float)) or sales_growth <= MIN_SALES_GROWTH:
+            sg_disp = f"{sales_growth * 100:.1f}%" if isinstance(sales_growth, (int, float)) else "N/A"
+            return False, {"reason": f"Sales Growth ({sg_disp}) <= 50%"}
+
         high_52 = info.get("fiftyTwoWeekHigh")
         low_52 = info.get("fiftyTwoWeekLow")
         range_52 = (
@@ -224,8 +274,11 @@ def evaluate_trusty_stock(symbol: str) -> tuple[bool, dict]:
             "mcap_cr": mcap / 1e7,
             "profit_label": profit_label,
             "profit_cr": net_profit_cr,
-            "pe": pe_str,
-            "roe": roe_str,
+            "pe": f"{pe:.1f}",
+            "roe": f"{roe * 100:.1f}%",
+            "eps": f"₹{eps:.2f}",
+            "profit_growth": f"+{profit_growth * 100:.1f}%",
+            "sales_growth": f"+{sales_growth * 100:.1f}%",
             "range_52": range_52,
         }
         return True, details
@@ -282,7 +335,7 @@ def check_holdings(holdings: list[str], history: dict) -> None:
 
 
 def scan_market_gainers(symbols: list[str], history: dict) -> None:
-    """Rule 1: Find trusty NSE stocks < ₹500, >= +3% up, and profitable in last 1 year."""
+    """Rule 1: Find trusty high-growth NSE stocks < ₹500, >= +3% up, and 1Y profitable."""
     if not symbols:
         return
 
@@ -325,8 +378,9 @@ def scan_market_gainers(symbols: list[str], history: dict) -> None:
                 f"📌 <b>{clean_name}</b> ({info['name']})\n"
                 f"   • Price: <b>₹{curr_price:.2f}</b> (<b>+{pct_change:.2f}%</b>)\n"
                 f"   • Sector: {info['sector']} | MCap: ₹{info['mcap_cr']:,.0f} Cr\n"
-                f"   • {info['profit_label']}: ₹{info['profit_cr']:,.1f} Cr | P/E: {info['pe']} | ROE: {info['roe']}\n"
-                f"   • 52W Range: {info['range_52']}\n"
+                f"   • PE: {info['pe']} | ROE: {info['roe']} | EPS: {info['eps']}\n"
+                f"   • Profit Growth: <b>{info['profit_growth']}</b> | Sales Growth: <b>{info['sales_growth']}</b>\n"
+                f"   • {info['profit_label']}: ₹{info['profit_cr']:,.1f} Cr | 52W: {info['range_52']}\n"
                 f"   • <a href=\"https://www.screener.in/company/{clean_name}/\">View Fundamentals on Screener</a>"
             )
             history["gainers"].append(sym)
@@ -335,11 +389,11 @@ def scan_market_gainers(symbols: list[str], history: dict) -> None:
 
     if qualified_alerts:
         now_str = datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST")
-        chunk_size = 8
+        chunk_size = 7
         for idx in range(0, len(qualified_alerts), chunk_size):
             chunk = qualified_alerts[idx : idx + chunk_size]
             msg = (
-                f"📈 <b>TRUSTY STOCK GAINER ALERT (&lt; ₹{int(MAX_PRICE_LIMIT)}, +{int(MIN_GAIN_PCT)}%+, 1Y Profitable)</b>\n"
+                f"📈 <b>HIGH-GROWTH TRUSTY GAINER ALERT (&lt; ₹{int(MAX_PRICE_LIMIT)}, +{int(MIN_GAIN_PCT)}%+)</b>\n"
                 f"🕒 {now_str}\n\n"
                 + "\n\n".join(chunk)
             )
@@ -353,7 +407,7 @@ def main():
     args = parser.parse_args()
 
     if args.test_telegram:
-        ok = send_telegram_message("✅ <b>Test Successful!</b> Aapka Updated Stock Alert Bot Telegram se connect ho gaya hai.")
+        ok = send_telegram_message("✅ <b>Test Successful!</b> Aapka High-Growth Stock Alert Bot Telegram se connect ho gaya hai.")
         sys.exit(0 if ok else 1)
 
     if not args.force and not is_market_open():
